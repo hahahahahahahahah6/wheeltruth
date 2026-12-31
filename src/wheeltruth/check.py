@@ -7,6 +7,10 @@ import base64
 import csv
 import hashlib
 import io
+import configparser
+import shutil
+import time
+from collections import Counter
 import os
 import re
 import subprocess
@@ -71,7 +75,7 @@ def parse_wheel_filename(filename):
     if not base.endswith(".whl"):
         return None, None
     parts = base[:-4].split("-")
-    if len(parts) < 5:
+    if len(parts) not in (5, 6) or any(not part for part in parts) or (len(parts) == 6 and not re.match(r"^\d", parts[2])):
         return None, None
     rest = parts[:-3]  # name, version, [build]
     if len(rest) == 3:
@@ -85,7 +89,7 @@ def parse_wheel_filename(filename):
 
 def parse_sdist_filename(filename):
     base = os.path.basename(filename)
-    for suffix in (".tar.gz", ".tgz", ".zip"):
+    for suffix in (".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".zip", ".tar"):
         if base.endswith(suffix):
             stem = base[: -len(suffix)]
             if "-" in stem:
@@ -96,6 +100,35 @@ def parse_sdist_filename(filename):
 
 def _norm_name(name):
     return re.sub(r"[-_.]+", "-", name or "").lower()
+
+
+def _version_key(value):
+    value = (value or "").lower().replace("_", "-")
+    pattern = (r"^v?(?:(\d+)!)?(\d+(?:\.\d+)*)"
+               r"(?:[-_.]?(a|alpha|b|beta|c|rc|pre|preview)[-_.]?(\d*))?"
+               r"(?:(?:-(\d+))|(?:[-_.]?(?:post|rev|r)[-_.]?(\d*)))?"
+               r"(?:[-_.]?dev[-_.]?(\d*))?(?:\+([a-z0-9]+(?:[-_.][a-z0-9]+)*))?$")
+    m = re.match(pattern, value)
+    if not m:
+        return None
+    epoch, release, label, pre, post_num, post, dev, local = m.groups()
+    release = [int(x) for x in release.split(".")]
+    while len(release) > 1 and release[-1] == 0:
+        release.pop()
+    labels = {"alpha": "a", "beta": "b", "c": "rc", "pre": "rc", "preview": "rc"}
+    local = tuple(int(x) if x.isdigit() else x for x in re.split(r"[-_.]", local)) if local else None
+    return (int(epoch or 0), tuple(release), (labels.get(label, label), int(pre or 0)) if label else None,
+            int(post_num or post or 0) if post_num is not None or post is not None else None,
+            int(dev or 0) if dev is not None else None, local)
+
+
+def _versions_equal(a, b):
+    ka, kb = _version_key(a), _version_key(b)
+    return ka == kb if ka is not None and kb is not None else a == b
+
+
+def _unsafe(path):
+    return path.startswith("/") or "\\" in path or ".." in path.split("/")
 
 
 def parse_rfc822_headers(text):
@@ -109,7 +142,7 @@ def parse_rfc822_headers(text):
             headers[key][-1] += "\n" + line.strip()
         elif ":" in line:
             k, v = line.split(":", 1)
-            key = k.strip()
+            key = "-".join(part.capitalize() for part in k.strip().split("-"))
             headers.setdefault(key, []).append(v.strip())
         else:
             key = None
@@ -137,9 +170,13 @@ class WheelData:
     def __init__(self, path):
         self.path = path
         self.files = []
+        self.entries = []
         self.record = {}  # path -> (hash, size)
         self.metadata = {}
         self.entry_points = {}
+        self.wheel_headers = {}
+        self.record_duplicates = set()
+        self.metadata_present = False
         self.dist_info = ""
         self.filename_name, self.filename_version = parse_wheel_filename(path)
 
@@ -147,7 +184,8 @@ class WheelData:
 def read_wheel(path):
     wheel = WheelData(path)
     with zipfile.ZipFile(path) as zf:
-        wheel.files = [n for n in zf.namelist() if not n.endswith("/")]
+        wheel.entries = zf.namelist()
+        wheel.files = [n for n in wheel.entries if not n.endswith("/")]
         dist_infos = {n.split("/")[0] for n in wheel.files if _is_dist_info(n)}
         # A wheel may contain vendored distributions, including their dist-info
         # directories.  Select this wheel's metadata directory rather than the
@@ -169,9 +207,12 @@ def read_wheel(path):
             wheel.dist_info = next(iter(dist_infos))
         for name in wheel.files:
             if name == f"{wheel.dist_info}/METADATA" and wheel.dist_info:
+                wheel.metadata_present = True
                 wheel.metadata = parse_rfc822_headers(
                     zf.read(name).decode("utf-8", "replace")
                 )
+            elif name == f"{wheel.dist_info}/WHEEL" and wheel.dist_info:
+                wheel.wheel_headers = parse_rfc822_headers(zf.read(name).decode("utf-8", "replace"))
             elif name == f"{wheel.dist_info}/entry_points.txt" and wheel.dist_info:
                 wheel.entry_points = parse_entry_points(
                     zf.read(name).decode("utf-8", "replace")
@@ -180,6 +221,8 @@ def read_wheel(path):
                 text = zf.read(name).decode("utf-8", "replace")
                 for row in csv.reader(io.StringIO(text)):
                     if len(row) >= 1 and row[0]:
+                        if row[0] in wheel.record:
+                            wheel.record_duplicates.add(row[0])
                         wheel.record[row[0]] = (
                             row[1] if len(row) > 1 else "",
                             row[2] if len(row) > 2 else "",
@@ -191,33 +234,34 @@ class SdistData:
     def __init__(self, path):
         self.path = path
         self.files = []
+        self.entries = []
         self.pkg_info = {}
         self.filename_name, self.filename_version = parse_sdist_filename(path)
 
 
 def read_sdist(path):
     sdist = SdistData(path)
-    base = os.path.basename(path)
-    if base.endswith(".zip"):
+    def select(names):
+        candidates = [n for n in names if n.split("/")[-1] == "PKG-INFO" and n.count("/") <= 1]
+        expected = "%s-%s" % (sdist.filename_name, sdist.filename_version)
+        return min(candidates, key=lambda n: (n.count("/"), not n.startswith(expected + "/"), n)) if candidates else None
+    if path.endswith(".zip"):
         with zipfile.ZipFile(path) as zf:
-            sdist.files = [n for n in zf.namelist() if not n.endswith("/")]
-            for n in sdist.files:
-                if n.count("/") == 1 and n.endswith("PKG-INFO"):
-                    sdist.pkg_info = parse_rfc822_headers(
-                        zf.read(n).decode("utf-8", "replace")
-                    )
+            sdist.entries = zf.namelist()
+            sdist.files = [n for n in sdist.entries if not n.endswith("/")]
+            chosen = select(sdist.files)
+            if chosen:
+                sdist.pkg_info = parse_rfc822_headers(zf.read(chosen).decode("utf-8", "replace"))
     else:
         with tarfile.open(path, "r:*") as tf:
-            for member in tf.getmembers():
-                if member.isfile():
-                    sdist.files.append(member.name)
-            for n in sdist.files:
-                if n.count("/") == 1 and n.endswith("PKG-INFO"):
-                    f = tf.extractfile(n)
-                    if f:
-                        sdist.pkg_info = parse_rfc822_headers(
-                            f.read().decode("utf-8", "replace")
-                        )
+            members = tf.getmembers()
+            sdist.entries = [m.name for m in members]
+            sdist.files = [m.name for m in members if m.isfile()]
+            chosen = select(sdist.files)
+            if chosen:
+                f = tf.extractfile(chosen)
+                if f:
+                    sdist.pkg_info = parse_rfc822_headers(f.read().decode("utf-8", "replace"))
     return sdist
 
 
@@ -232,6 +276,11 @@ def _meta_name_version(headers):
 
 def check_metadata_consistency(kind, headers, filename_name, filename_version, rep):
     name, version = _meta_name_version(headers)
+    for field in ("Name", "Version"):
+        if len(headers.get(field, [])) > 1:
+            rep.add("error", "metadata-duplicate-field", "duplicate %s header" % field)
+    if headers and not headers.get("Metadata-Version"):
+        rep.add("warning", "metadata-no-version-field", "metadata has no Metadata-Version header")
     if not name:
         rep.add("error", "metadata-no-name", "METADATA/PKG-INFO has no Name field")
     if not version:
@@ -242,7 +291,7 @@ def check_metadata_consistency(kind, headers, filename_name, filename_version, r
             "metadata-name-mismatch",
             f"filename implies name {filename_name!r} but metadata says {name!r}",
         )
-    if filename_version and version and filename_version != version:
+    if filename_version and version and not _versions_equal(filename_version, version):
         rep.add(
             "warning",
             "metadata-version-mismatch",
@@ -262,52 +311,52 @@ def check_record(wheel, rep):
         rep.add("error", "bad-wheel", f"{wheel.path} is not a valid zip file")
         return
     with zf:
+        for f in sorted(wheel.record_duplicates):
+            rep.add("error", "record-duplicate-row", "duplicate RECORD row: " + f)
+        for f in sorted(set(wheel.entries) | set(wheel.record)):
+            if _unsafe(f):
+                rep.add("error", "wheel-unsafe-path", "unsafe wheel path: " + f)
+        for f, count in sorted(Counter(wheel.entries).items()):
+            if count > 1:
+                rep.add("error", "wheel-duplicate-entry", "duplicate wheel entry: " + f)
         if not wheel.record:
             rep.add("error", "record-missing", "wheel has no .dist-info/RECORD")
             return
         zfiles = set(wheel.files)
         for f in sorted(zfiles):
-            if _is_signature_record(f):
-                continue
-            if f not in wheel.record:
-                rep.add(
-                    "error",
-                    "record-entry-missing",
-                    f"file {f} is in the wheel but not listed in RECORD",
-                )
-        for f in sorted(wheel.record):
-            digest, size = wheel.record[f]
-            if f not in zfiles:
-                rep.add(
-                    "error",
-                    "record-dangling",
-                    f"RECORD lists {f} but it is missing from the wheel",
-                )
-                continue
+            if not _is_signature_record(f) and f not in wheel.record:
+                rep.add("error", "record-entry-missing", "file %s is in the wheel but not listed in RECORD" % f)
+        for f, (digest, size) in sorted(wheel.record.items()):
+            is_self = f == wheel.dist_info + "/RECORD"
+            if is_self and (digest or size):
+                rep.add("warning", "record-self-hash", "RECORD row has a hash or size")
+            hasher = None
             if digest:
-                algo, _, expected = digest.partition("=")
-                if algo.lower() == "sha256":
-                    try:
-                        actual = _b64_nopad(hashlib.sha256(zf.read(f)).digest())
-                    except KeyError:
-                        continue
-                    if actual != expected:
-                        rep.add(
-                            "error",
-                            "record-hash-mismatch",
-                            f"RECORD hash mismatch for {f} (file changed after RECORD was written)",
-                        )
-            if size and size.isdigit():
+                algo, sep, expected = digest.partition("=")
                 try:
-                    actual_size = zf.getinfo(f).file_size
-                except KeyError:
-                    continue
-                if int(size) != actual_size:
-                    rep.add(
-                        "error",
-                        "record-size-mismatch",
-                        f"RECORD size mismatch for {f}: listed {size}, actual {actual_size}",
-                    )
+                    if not sep or not expected or not re.fullmatch(r"[A-Za-z0-9_-]+", expected):
+                        raise ValueError()
+                    hasher = hashlib.new(algo)
+                    if not hasher.digest_size:
+                        raise ValueError()
+                except (ValueError, TypeError):
+                    rep.add("error", "record-hash-malformed", "malformed RECORD hash for " + f)
+                else:
+                    if algo.lower() in ("md5", "sha1"):
+                        rep.add("warning", "record-hash-weak", "weak RECORD hash for " + f)
+            if size and (not size.isascii() or not size.isdigit()):
+                rep.add("error", "record-size-malformed", "malformed RECORD size for " + f)
+            if f not in zfiles:
+                rep.add("error", "record-dangling", "RECORD lists %s but it is missing from the wheel" % f)
+                continue
+            if hasher and not is_self:
+                with zf.open(f) as source:
+                    for chunk in iter(lambda: source.read(65536), b""):
+                        hasher.update(chunk)
+                if _b64_nopad(hasher.digest()) != expected:
+                    rep.add("error", "record-hash-mismatch", "RECORD hash mismatch for " + f)
+            if size and size.isascii() and size.isdigit() and not is_self and int(size) != zf.getinfo(f).file_size:
+                rep.add("error", "record-size-mismatch", "RECORD size mismatch for " + f)
 
 
 def _module_path(module, files):
@@ -318,24 +367,30 @@ def _module_path(module, files):
     for candidate in (rel + ".py", rel + "/__init__.py"):
         if candidate in files:
             return candidate
+    directory, _, stem = rel.rpartition("/")
+    for candidate in files:
+        parent, _, base = candidate.rpartition("/")
+        if parent == directory and base.split(".", 1)[0] == stem and base.endswith((".so", ".pyd", ".dylib")):
+            return candidate
     return None
 
 
 def _init_exports(path, attribute, zf):
     """Check an __init__.py for a locally defined or imported attribute."""
-    if not path.endswith("/__init__.py"):
-        return False
     try:
         tree = ast.parse(zf.read(path).decode("utf-8", "replace"))
     except (KeyError, SyntaxError, ValueError):
-        return False
+        return None
     for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets):
+            if isinstance(node.value, (ast.List, ast.Tuple, ast.Set)) and any(isinstance(e, ast.Constant) and e.value == attribute for e in node.value.elts):
+                return True
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             if node.name == attribute:
                 return True
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
-                if (alias.asname or alias.name.rsplit(".", 1)[-1]) == attribute:
+                if (alias.asname or (alias.name.split(".")[0] if isinstance(node, ast.Import) else alias.name)) == attribute:
                     return True
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -347,7 +402,7 @@ def _init_exports(path, attribute, zf):
 
 def _entry_point_target_path(value, files, zf):
     """Resolve 'module:attr [extras]' to a path inside the wheel, or None."""
-    target = value.split()[0]  # strip "[extra]" markers
+    target = value.split()[0] if value.split() else ""  # strip "[extra]" markers
     # Custom entry-point groups sometimes identify a shipped data file rather
     # than an importable Python object (NumPy's pkg-config entry is one).
     if target in files:
@@ -371,12 +426,20 @@ def check_entry_points(wheel, rep):
     with zipfile.ZipFile(wheel.path) as zf:
         for group in sorted(wheel.entry_points):
             for name, value in wheel.entry_points[group]:
-                if _entry_point_target_path(value, files, zf) is None:
+                if not value.strip():
+                    rep.add("error", "entry-point-empty", "[%s] %s has an empty target" % (group, name))
+                    continue
+                path = _entry_point_target_path(value, files, zf)
+                if path is None:
                     rep.add(
                         "error",
                         "entry-point-dangling",
                         f"[{group}] {name} = {value}: target not found in wheel",
                     )
+                elif ":" in value and path.endswith(".py") and value.split()[0] not in files:
+                    attr = value.split()[0].partition(":")[2].split(".")[0]
+                    if attr and _init_exports(path, attr, zf) is False:
+                        rep.add("error", "entry-point-attr-missing", "[%s] %s: attribute %s missing" % (group, name, attr))
 
 
 def _top_package_dirs(files):
@@ -451,15 +514,45 @@ def check_wheel_contents(wheel, rep):
         rep.add(
             "warning", "wheel-no-python", "wheel contains no .py files at all"
         )
-    check_metadata_consistency(
-        "wheel", wheel.metadata, wheel.filename_name, wheel.filename_version, rep
-    )
+    if not wheel.filename_name:
+        rep.add("error", "wheel-filename-invalid", "invalid wheel filename")
+    if not wheel.metadata_present:
+        rep.add("error", "metadata-missing", "wheel has no METADATA file")
+    else:
+        check_metadata_consistency("wheel", wheel.metadata, wheel.filename_name, wheel.filename_version, rep)
+        match = re.match(r"^(.+)-([^-]+)\.dist-info$", wheel.dist_info)
+        name, version = _meta_name_version(wheel.metadata)
+        if match and ((name and _norm_name(match.group(1)) != _norm_name(name)) or (version and not _versions_equal(match.group(2), version))):
+            rep.add("error", "dist-info-mismatch", "dist-info directory disagrees with metadata")
+    if wheel.dist_info + "/WHEEL" not in wheel.files:
+        rep.add("error", "wheel-file-missing", "wheel has no WHEEL file")
+    elif not wheel.wheel_headers.get("Tag"):
+        rep.add("warning", "wheel-no-tag", "WHEEL has no Tag headers")
+    elif wheel.filename_name:
+        def tags(values):
+            result = set()
+            for value in values:
+                parts = value.split("-")
+                if len(parts) == 3:
+                    for py in parts[0].split("."):
+                        for abi in parts[1].split("."):
+                            for platform in parts[2].split("."):
+                                result.add((py, abi, platform))
+                else:
+                    result.add((value,))
+            return result
+        filename_tag = "-".join(os.path.basename(wheel.path)[:-4].split("-")[-3:])
+        if tags(wheel.wheel_headers["Tag"]) != tags([filename_tag]):
+            rep.add("warning", "wheel-tag-mismatch", "WHEEL tags disagree with filename")
     check_record(wheel, rep)
     check_entry_points(wheel, rep)
     check_typing(wheel, rep)
 
 
 def check_sdist_contents(sdist, rep):
+    for path in sorted(set(sdist.entries)):
+        if _unsafe(path):
+            rep.add("error", "sdist-unsafe-path", "unsafe sdist path: " + path)
     if not sdist.pkg_info:
         rep.add("error", "sdist-no-pkg-info", "sdist has no PKG-INFO")
     else:
@@ -499,7 +592,7 @@ def check_wheel_vs_sdist(wheel, sdist, rep):
     s_groups = {}
     for f in sdist.files:
         n = _normalize_sdist_path(f)
-        if not n or n.endswith("/"):
+        if not n or n.endswith("/") or "__pycache__" in n.split("/") or n.endswith(".pyc") or any(x.endswith(".egg-info") for x in n.split("/")):
             continue
         top = n.split("/")[0]
         # Only compare things that look like shippable packages/modules.
@@ -511,7 +604,7 @@ def check_wheel_vs_sdist(wheel, sdist, rep):
         w_groups.setdefault(top, []).append(f)
 
     for top in sorted(s_groups):
-        if top in _NON_PACKAGE_TOPS:
+        if top in _NON_PACKAGE_TOPS or "/" not in s_groups[top][0]:
             continue
         s_here = s_groups[top]
         # Skip top-level non-package files (setup.py, README, ...) and dirs
@@ -541,7 +634,7 @@ def check_wheel_vs_sdist(wheel, sdist, rep):
             )
     # Top-level modules (foo.py) that exist in sdist but not wheel.
     s_toplevel_py = {
-        n for n in (_normalize_sdist_path(f) for f in sdist.files) if n and "/" not in n and n.endswith(".py")
+        n for n in (_normalize_sdist_path(f) for f in sdist.files) if n and "/" not in n and n.endswith(".py") and n not in {"setup.py", "conftest.py", "noxfile.py"}
     }
     w_toplevel_py = {f for f in wfiles if "/" not in f and f.endswith(".py")}
     for missing in sorted(s_toplevel_py - w_toplevel_py):
@@ -564,93 +657,77 @@ def _read_text(path):
 
 
 def expected_packages_from_project(projdir):
-    """Best-effort (name, [top-level packages]) from project config files.
-
-    Returns (name_or_None, packages_or_None). Parses pyproject.toml,
-    setup.cfg and setup.py with small targeted parsers (no external deps).
-    """
-    name = None
-    packages = None
-
-    pyproject = _read_text(os.path.join(projdir, "pyproject.toml"))
-    if pyproject:
-        # [project] name
-        m = re.search(
-            r"(?ms)^\[project\].*?^\s*name\s*=\s*[\"']([^\"']+)[\"']", pyproject
-        )
-        if m:
-            name = m.group(1)
-        # [tool.setuptools.packages.find] namespaces / include
-        m = re.search(
-            r"(?ms)^\[tool\.setuptools\.packages\.find\].*?^\s*namespaces\s*=\s*(true|false)",
-            pyproject,
-        )
-        # explicit [tool.setuptools] packages = [...]
-        m2 = re.search(
-            r"(?ms)^\[tool\.setuptools\].*?^\s*packages\s*=\s*\[([^\]]*)\]",
-            pyproject,
-        )
-        if m2:
-            packages = re.findall(r"[\"']([\w.]+)[\"']", m2.group(1))
-
-    setup_cfg = _read_text(os.path.join(projdir, "setup.cfg"))
-    if setup_cfg:
-        m = re.search(r"(?m)^\[metadata\].*?^name\s*=\s*(.+)$", setup_cfg)
-        if m and not name:
-            name = m.group(1).strip()
-        m = re.search(r"(?m)^\[options\].*?^packages\s*=\s*(.+)$", setup_cfg)
-        if m and packages is None:
-            first = m.group(1).strip()
-            if first == "find:":
-                packages = None  # auto-discovery; handled below
-            else:
-                # multi-line list under [options]
-                block = re.search(
-                    r"(?m)^\[options\].*?^packages\s*=\s*\n((?:[ \t]+\S.*\n?)+)",
-                    setup_cfg,
-                )
-                if block:
-                    packages = [
-                        ln.strip()
-                        for ln in block.group(1).splitlines()
-                        if ln.strip()
-                    ]
-                else:
-                    packages = [p.strip() for p in first.split(",") if p.strip()]
-
-    setup_py = _read_text(os.path.join(projdir, "setup.py"))
-    if setup_py:
-        if not name:
-            m = re.search(r"name\s*=\s*[\"']([^\"']+)[\"']", setup_py)
-            if m:
-                name = m.group(1)
+    """Return the configured distribution name and expected top-level imports."""
+    name, packages = None, None
+    text = _read_text(os.path.join(projdir, "pyproject.toml"))
+    sections = {}
+    current = None
+    for line in text.splitlines():
+        match = re.match(r"^\s*\[\[?([^\]]+)\]\]?\s*(?:#.*)?$", line)
+        if match:
+            current = match.group(1).strip()
+            sections.setdefault(current, []).append([])
+        elif current:
+            sections[current][-1].append(line)
+    def section(key):
+        return "\n".join(sections.get(key, [[]])[0])
+    def string(block, key):
+        m = re.search(r"(?m)^\s*" + re.escape(key) + r"\s*=\s*[\"']([^\"']+)[\"']", block)
+        return m.group(1) if m else None
+    def array(block, key):
+        m = re.search(r"(?ms)^\s*" + re.escape(key) + r"\s*=\s*\[([^\]]*)\]", block)
+        return re.findall(r"[\"']([^\"']+)[\"']", m.group(1)) if m else None
+    name = string(section("project"), "name") or string(section("tool.poetry"), "name")
+    st = section("tool.setuptools")
+    for values in (array(st, "packages"), array(st, "py-modules"),
+                   array(section("tool.hatch.build.targets.wheel"), "packages")):
+        if values is not None:
+            packages = (packages or []) + values
+    flit = string(section("tool.flit.module"), "name")
+    if flit:
+        packages = (packages or []) + [flit]
+    poetry = sections.get("tool.poetry.packages", [])
+    if poetry:
+        include = string("\n".join(poetry[0]), "include")
+        if include:
+            packages = (packages or []) + [include]
+    cfg = configparser.ConfigParser(interpolation=None)
+    try:
+        cfg.read_string(_read_text(os.path.join(projdir, "setup.cfg")))
+        name = name or cfg.get("metadata", "name", fallback=None)
         if packages is None:
-            m = re.search(r"packages\s*=\s*\[([^\]]*)\]", setup_py)
-            if m:
-                packages = re.findall(r"[\"']([\w.]+)[\"']", m.group(1))
-
+            values = []
+            for key in ("packages", "py_modules"):
+                value = cfg.get("options", key, fallback="")
+                if value.strip() and value.strip() != "find:":
+                    values.extend(x for x in re.split(r"[,\s]+", value) if x)
+            packages = values or None
+    except configparser.Error:
+        pass
+    setup = _read_text(os.path.join(projdir, "setup.py"))
+    if not name:
+        m = re.search(r"name\s*=\s*[\"']([^\"']+)[\"']", setup)
+        name = m.group(1) if m else None
     if packages is None:
-        # Auto-discovery fallback: top-level dirs with __init__.py (+ src/ layout).
-        found = []
-        for base in ("", "src"):
-            d = os.path.join(projdir, base) if base else projdir
+        m = re.search(r"packages\s*=\s*\[([^\]]*)\]", setup, re.S)
+        if m:
+            packages = re.findall(r"[\"']([\w.]+)[\"']", m.group(1))
+    if packages is None:
+        def discover(base, namespace):
+            found = []
             try:
-                entries = os.listdir(d)
+                entries = os.listdir(base)
             except OSError:
-                continue
+                return found
             for entry in entries:
-                full = os.path.join(d, entry)
-                if os.path.isdir(full) and os.path.isfile(
-                    os.path.join(full, "__init__.py")
-                ):
+                full = os.path.join(base, entry)
+                if entry.startswith(".") or entry in _NON_PACKAGE_TOPS or not os.path.isdir(full):
+                    continue
+                if os.path.isfile(os.path.join(full, "__init__.py")) or (namespace and any(f.endswith(".py") for _, _, fs in os.walk(full) for f in fs)):
                     found.append(entry)
-        packages = sorted(set(found)) or None
-
-    # Normalize dotted names to top-level dirs.
-    if packages:
-        tops = sorted({p.split(".")[0] for p in packages})
-    else:
-        tops = None
+            return found
+        packages = discover(os.path.join(projdir, "src"), True) or discover(projdir, False)
+    tops = sorted({p.replace("\\", "/").rstrip("/").split("/")[-1].split(".")[0] for p in packages}) if packages else None
     return name, tops
 
 
@@ -676,6 +753,7 @@ def check_project_against_wheel(wheel, projdir, rep):
     wheel_toplevel_py = {
         f[:-3] for f in wheel.files if "/" not in f and f.endswith(".py")
     }
+    wheel_toplevel_py.update(f.split(".", 1)[0] for f in wheel.files if "/" not in f and f.endswith((".so", ".pyd", ".dylib")))
     for top in tops:
         if top not in wheel_tops and top not in wheel_toplevel_py:
             rep.add(
@@ -691,68 +769,65 @@ def check_project_against_wheel(wheel, projdir, rep):
 def _top_level_modules(wheel):
     mods = set()
     for f in wheel.files:
-        if _is_dist_info(f) or "__pycache__" in f:
+        if _is_dist_info(f) or "__pycache__" in f.split("/"):
             continue
-        if "/" not in f and f.endswith(".py"):
-            mods.add(f[:-3])
-        elif f.endswith("/__init__.py"):
+        if "/" not in f and f.endswith((".py", ".so", ".pyd", ".dylib")):
+            mods.add(f.split(".", 1)[0])
+        elif "/" in f and f.endswith(".py"):
             mods.add(f.split("/")[0])
-    return sorted(m for m in mods if m.isidentifier())[:25]
+    return sorted(m for m in mods if m.isidentifier())
 
 
 def smoke_test_wheel(wheel, rep, timeout=180):
-    """Install the wheel into a throwaway venv and import top-level modules."""
     mods = _top_level_modules(wheel)
+    if len(mods) > 25:
+        rep.add("info", "smoke-truncated", "smoke test limited to 25 modules")
+        mods = mods[:25]
     if not mods:
         rep.add("info", "smoke-no-modules", "smoke test skipped: no importable modules found")
         return
     tmp = tempfile.mkdtemp(prefix="wheeltruth-smoke-")
-    venv_dir = os.path.join(tmp, "venv")
+    deadline = time.monotonic() + timeout
+    def run(args, cap):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(args, timeout)
+        return subprocess.run(args, capture_output=True, text=True, timeout=min(cap, remaining), cwd=tmp)
     try:
-        proc = subprocess.run(
-            [sys.executable, "-m", "venv", venv_dir],
-            capture_output=True, text=True, timeout=120,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        rep.add("info", "smoke-unavailable", f"smoke test unavailable: {exc}")
-        return
-    if proc.returncode != 0:
-        rep.add("info", "smoke-unavailable", "smoke test unavailable: venv creation failed")
-        return
-    bindir = os.path.join(venv_dir, "Scripts" if os.name == "nt" else "bin")
-    pip = os.path.join(bindir, "pip")
-    vpy = os.path.join(bindir, "python")
-    try:
-        proc = subprocess.run(
-            [pip, "install", "--no-deps", "--no-index", "--quiet", wheel.path],
-            capture_output=True, text=True, timeout=120,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        rep.add("warning", "smoke-install-failed", f"smoke test: pip install failed: {exc}")
-        return
-    if proc.returncode != 0:
-        rep.add(
-            "error", "smoke-install-failed",
-            "smoke test: pip install of the wheel failed",
-            detail=proc.stderr[-2000:],
-        )
-        return
-    failed = []
-    for mod in mods:
+        venv_dir = os.path.join(tmp, "venv")
         try:
-            proc = subprocess.run(
-                [vpy, "-c", f"import {mod}"],
-                capture_output=True, text=True, timeout=30,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            failed.append((mod, "timeout"))
-            continue
-        if proc.returncode != 0:
-            failed.append((mod, proc.stderr.strip().splitlines()[-1][:200] if proc.stderr.strip() else "import failed"))
-    for mod, err in failed:
-        rep.add("error", "smoke-import-failed", f"smoke test: import {mod} failed: {err}")
-    if not failed:
-        rep.add("info", "smoke-ok", f"smoke test: {len(mods)} top-level module(s) imported cleanly")
+            proc = run([sys.executable, "-m", "venv", venv_dir], 120)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            rep.add("info", "smoke-unavailable", "smoke test unavailable: %s" % exc)
+            return
+        if proc.returncode:
+            rep.add("info", "smoke-unavailable", "smoke test unavailable: venv creation failed")
+            return
+        bindir = os.path.join(venv_dir, "Scripts" if os.name == "nt" else "bin")
+        vpy = os.path.join(bindir, "python.exe" if os.name == "nt" else "python")
+        try:
+            proc = run([vpy, "-m", "pip", "install", "--no-deps", "--no-index", "--quiet", os.path.abspath(wheel.path)], 120)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            rep.add("warning", "smoke-install-failed", "smoke test: pip install failed: %s" % exc)
+            return
+        if proc.returncode:
+            rep.add("error", "smoke-install-failed", "smoke test: pip install of the wheel failed", detail=proc.stderr[-2000:])
+            return
+        failed = []
+        for mod in mods:
+            try:
+                proc = run([vpy, "-c", "import " + mod], 30)
+            except (OSError, subprocess.TimeoutExpired):
+                failed.append((mod, "timeout"))
+                continue
+            if proc.returncode:
+                failed.append((mod, proc.stderr.strip().splitlines()[-1][:200] if proc.stderr.strip() else "import failed"))
+        for mod, err in failed:
+            rep.add("error", "smoke-import-failed", "smoke test: import %s failed: %s" % (mod, err))
+        if not failed:
+            rep.add("info", "smoke-ok", "smoke test: %d top-level module(s) imported cleanly" % len(mods))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 # ----------------------------------------------------------------- reports
@@ -792,7 +867,24 @@ def check_artifacts(paths, project=None, smoke=False):
     reports = []
     wheels = []
     sdists = []
+    expanded = []
+    suffixes = (".whl", ".tar.gz", ".tgz", ".zip", ".tar.bz2", ".tar.xz", ".tar")
     for path in paths:
+        path = os.fspath(path)
+        if os.path.isdir(path):
+            entries = [os.path.join(path, f) for f in sorted(os.listdir(path)) if f.endswith(suffixes) and os.path.isfile(os.path.join(path, f))]
+            if not entries:
+                rep = ArtifactReport(path, "unknown")
+                rep.add("error", "no-artifacts", "directory contains no artifacts")
+                expanded.append(rep)
+            else:
+                expanded.extend(entries)
+        else:
+            expanded.append(path)
+    for path in expanded:
+        if isinstance(path, ArtifactReport):
+            reports.append(path)
+            continue
         base = os.path.basename(path)
         rep = None
         try:
@@ -805,7 +897,7 @@ def check_artifacts(paths, project=None, smoke=False):
                     check_project_against_wheel(wheel, project, rep)
                 if smoke:
                     smoke_test_wheel(wheel, rep)
-            elif base.endswith((".tar.gz", ".tgz", ".zip")):
+            elif base.endswith((".tar.gz", ".tgz", ".zip", ".tar.bz2", ".tar.xz", ".tar")):
                 rep = ArtifactReport(path, "sdist")
                 sdist = read_sdist(path)
                 sdists.append((sdist, rep))
@@ -813,7 +905,7 @@ def check_artifacts(paths, project=None, smoke=False):
             else:
                 rep = ArtifactReport(path, "unknown")
                 rep.add("error", "unknown-artifact",
-                        f"don't know how to check {base!r}: expected .whl or .tar.gz")
+                        f"don't know how to check {base!r}: expected .whl, .tar.gz, .tgz, .zip, .tar.bz2, .tar.xz or .tar")
         except (zipfile.BadZipFile, tarfile.TarError, OSError) as exc:
             if rep is None:
                 rep = ArtifactReport(path, "unknown")
@@ -825,14 +917,21 @@ def check_artifacts(paths, project=None, smoke=False):
         # Pair each wheel with the sdist of the same distribution when possible.
         for wheel, wrep in wheels:
             wn = _norm_name(wheel.filename_name or (wheel.metadata.get("Name") or [""])[0])
-            partner = None
+            candidates = []
             for sdist, _srep in sdists:
                 sn = _norm_name(sdist.filename_name or (sdist.pkg_info.get("Name") or [""])[0])
-                if wn and sn and wn == sn:
-                    partner = sdist
-                    break
+                if wn and sn == wn:
+                    candidates.append(sdist)
+            partner = next((s for s in candidates if _versions_equal(wheel.filename_version, s.filename_version)), None)
+            if partner is None and candidates:
+                partner = candidates[0]
             if partner is None:
-                partner = sdists[0][0]
+                partner = next((s for s, _ in sdists if not wn or not _norm_name(s.filename_name or (s.pkg_info.get("Name") or [""])[0])), None)
+            if partner is None:
+                wrep.add("info", "wheel-sdist-unpaired", "no sdist matches this wheel")
+                continue
+            if wheel.filename_version and partner.filename_version and not _versions_equal(wheel.filename_version, partner.filename_version):
+                wrep.add("warning", "wheel-sdist-version-mismatch", "wheel and sdist versions differ")
             cross = ArtifactReport(f"{wheel.path} vs {partner.path}", "wheel-vs-sdist")
             check_wheel_vs_sdist(wheel, partner, cross)
             # Merge cross findings into the wheel's report for simpler output.
