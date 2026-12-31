@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 
 from . import check as _check
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 
 def _exit_code(reports):
@@ -23,7 +24,9 @@ def _exit_code(reports):
 
 def cmd_check(args):
     reports = _check.check_artifacts(args.artifacts, project=args.project, smoke=args.smoke)
-    if args.report == "md":
+    if args.report == "json":
+        sys.stdout.write(json.dumps([{"path": r.path, "kind": r.kind, "findings": [{"severity": f.severity, "code": f.code, "message": f.message, "detail": f.detail} for f in r.findings]} for r in reports]) + "\n")
+    elif args.report == "md" and not args.quiet:
         sys.stdout.write(_check.render_markdown(reports))
     elif not args.quiet:
         sys.stdout.write(_check.render_text(reports))
@@ -40,17 +43,17 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("check", help="check built artifacts for missing content")
-    p.add_argument("artifacts", nargs="+", help=".whl and/or .tar.gz files to check")
+    p.add_argument("artifacts", nargs="+", help="artifact files or directories to check")
     p.add_argument("--project", default=None,
                    help="project directory with pyproject.toml/setup.cfg/setup.py "
                         "to derive expected packages from")
     p.add_argument("--smoke", action="store_true",
                    help="install the wheel into a throwaway venv and import "
                         "top-level modules")
-    p.add_argument("--report", choices=["text", "md"], default="text",
+    p.add_argument("--report", choices=["text", "md", "json"], default="text",
                    help="output format (default: text)")
     p.add_argument("--quiet", "-q", action="store_true",
-                   help="suppress output; only the exit code signals issues")
+                   help="suppress text and markdown output; JSON still prints")
     p.set_defaults(func=cmd_check)
     return parser
 
