@@ -42,8 +42,9 @@ wheeltruth check dist/* --project .
 # Install into a throwaway venv and import every top-level module
 wheeltruth check dist/*.whl --smoke
 
-# Machine-readable report for CI logs / PR comments
-wheeltruth check dist/* --report md
+# Markdown or machine-readable JSON reports
+wheeltruth check dist/ --report md
+wheeltruth check dist/ --report json
 ```
 
 Exit code is `0` when clean, `1` when issues are found — drop it straight into CI:
@@ -59,40 +60,43 @@ Exit code is `0` when clean, `1` when issues are found — drop it straight into
 
 ## What it checks
 
-**Wheel only**
-- `RECORD` completeness: every file in the zip is listed, every listed file
-  exists, and sha256 hashes/sizes match (tampered or hand-edited wheels fail).
-- `entry_points.txt`: every `console_scripts`/`gui_scripts` target resolves to
-  a module actually inside the wheel (no more `ModuleNotFoundError` on first run).
-- Typing stub coverage: in a typed package (ships `py.typed` or `.pyi` stubs),
-  a compiled extension module (`.so`/`.pyd`/`.dylib`) with neither a `.py`
-  source nor a `.pyi` stub is flagged — that's the case where downstream
-  type checkers truly get nothing (the MLX case: the dropped stubs described
-  compiled modules). Pure-Python packages with `py.typed` and inline
-  annotations are not flagged.
-- `METADATA` name/version consistency with the wheel filename.
+- Wheel filenames, metadata headers, distribution names and versions, WHEEL
+  tags, duplicate ZIP entries, and unsafe paths. Version comparisons account
+  for common equivalent PEP 440 forms.
+- RECORD completeness, duplicate rows, malformed or weak hashes, sizes, and
+  streamed digest verification. Entry points are checked for their module and,
+  for Python source, their first attribute. Compiled extensions are supported.
+- Typing coverage for compiled extensions in typed packages, and orphan stubs.
+- Sdist metadata and unsafe paths. Wheel and sdist files are compared after
+  pairing by distribution and version, including `src/` layouts. Supported
+  sdists are `.tar.gz`, `.tgz`, `.zip`, `.tar.bz2`, `.tar.xz`, and `.tar`.
+- With `--project`, configured or discovered top-level packages and modules
+  are checked against the wheel. `expected_packages_from_project` returns
+  `(name, tops)`, including declared `py-modules` in `tops`.
+- With `--smoke`, the wheel is installed without dependencies into a temporary
+  venv and up to 25 top-level modules and namespace packages are imported.
 
-**Wheel vs sdist**
-- Files tracked in the sdist's packages that never made it into the wheel
-  (the OpenSpace case), and vice versa. Handles `src/` layouts and ignores
-  `tests/`, `docs/`, etc.
+Directory arguments are expanded non-recursively in sorted order. `--quiet`
+suppresses text and Markdown; explicitly requested JSON is still printed.
+Warnings and errors produce exit code 1, while informational findings do not.
 
-**With `--project .`**
-- Packages declared in `pyproject.toml` / `setup.cfg` / `setup.py` (or
-  auto-discovered) actually exist in the wheel.
+## Limitations (v0.3)
 
-**With `--smoke`**
-- Installs the wheel into a throwaway venv (`--no-deps --no-index`) and
-  imports every top-level module.
+- This is a check-only tool. Project parsing and expected files are heuristics,
+  not proof; unusual layouts and dynamic configuration can be missed.
+- Top-level `.py` files in an sdist are expected in the wheel, except
+  `setup.py`, `conftest.py`, and `noxfile.py`. Cache files and egg-info
+  contents are ignored in the comparison.
+- Static entry-point checks cannot establish dynamically created attributes;
+  unparseable source and compiled extensions are not checked for attributes.
+- Smoke tests need `venv` and `pip`, omit dependencies, and import at most 25
+  modules. Stub checks cannot determine what a previous release shipped.
 
-## Limitations (v0.2)
+## Changelog
 
-- v0.2 is **check-only**: it reports problems, it doesn't fix your build config.
-- Heuristics, not proof: "expected files" are inferred from the sdist or
-  project config. Exotic layouts may produce false positives — file an issue.
-- `--smoke` needs a working `venv` + `pip` and takes a few seconds per wheel.
-- Stub checks are consistency checks; they can't know what the *previous*
-  release shipped.
+**0.3.0** — Hardened wheel, metadata, RECORD and entry-point checks; added
+sdist formats, project configuration support, isolated smoke tests, directory
+inputs and JSON reports.
 
 ## License
 
