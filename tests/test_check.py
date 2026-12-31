@@ -500,7 +500,7 @@ def test_cli_version(capsys):
     with pytest.raises(SystemExit) as exc:
         cli_main(["--version"])
     assert exc.value.code == 0
-    assert "0.2.0" in capsys.readouterr().out
+    assert "0.3.0" in capsys.readouterr().out
 
 
 # ------------------------------------------------------------------ smoke
@@ -543,3 +543,149 @@ def test_unreadable_artifact(tmp_path):
     bad.write_bytes(b"this is not a zip")
     (rep,) = C.check_artifacts([str(bad)])
     assert rep.findings and rep.findings[0].severity == "error"
+
+# v0.3 regression coverage
+
+def test_entry_point_attribute_and_namespace(tmp_path):
+    ep = '[x]\na = demo.mod:missing\nb = demo.mod:Class.method\nc = ns:main\nd = ns.sub:main\ne = x\nf = demo.bad:whatever\ng = demo.mod:exported\n'
+    whl = write_wheel(tmp_path / 'demo-0.1.0-py3-none-any.whl', {
+        'demo/mod.py': '__all__ = ["exported"]\nclass Class: pass\n',
+        'demo/bad.py': 'invalid syntax !!!', 'ns/sub.py': 'def main(): pass',
+    }, entry_points=ep)
+    rep, = C.check_artifacts([whl])
+    assert sum(f.code == 'entry-point-attr-missing' for f in rep.findings) == 1
+    assert sum(f.code == 'entry-point-dangling' for f in rep.findings) == 2
+    ep = '[x]\nx =\n'
+    whl = write_wheel(tmp_path / 'demo-0.1.0-py3-none-any.whl', {'demo.py': ''}, entry_points=ep)
+    assert ('error', 'entry-point-empty') in codes(C.check_artifacts([whl])[0])
+
+@pytest.mark.parametrize('module,path', [('_core', '_core.so'), ('demo._core', 'demo/_core.cpython-312-x86_64-linux-gnu.so'), ('demo._core', 'demo/_core.pyd'), ('demo._core', 'demo/_core.dylib')])
+def test_entry_point_extension(tmp_path, module, path):
+    whl = write_wheel(tmp_path / 'demo-0.1.0-py3-none-any.whl', {path: b'x'}, entry_points='[x]\na = %s:main\n' % module)
+    assert not {f.code for f in C.check_artifacts([whl])[0].findings} & {'entry-point-dangling', 'entry-point-attr-missing'}
+
+@pytest.mark.parametrize('a,b,equal', [('1.0','1.0.0',True), ('1.0rc1','1.0-rc1',True), ('1.0c1','1.0preview1',True), ('1.0','1.0.post1',False), ('1!1.0','1.0',False), ('v1.0-1','1.0.post1',True), ('1.0_dev1+ABC-1','1.0.dev1+abc.1',True), ('???','???',True)])
+def test_version_equivalence(a,b,equal):
+    assert C._versions_equal(a,b) == equal
+
+
+def test_headers_and_dist_info(tmp_path):
+    whl = write_wheel(tmp_path / 'demo-0.1.0-py3-none-any.whl', {'demo.py': '', 'demo-0.1.0.dist-info/METADATA': 'name: other\nNAME: demo\nversion: 0.1.0\n'})
+    found = codes(C.check_artifacts([whl])[0])
+    assert ('error', 'metadata-duplicate-field') in found
+    assert ('warning', 'metadata-no-version-field') in found
+    assert ('error', 'dist-info-mismatch') in found
+
+@pytest.mark.parametrize('filename', ['bad.whl','demo-1-x-py3-none-any.whl','demo--py3-none-any.whl'])
+def test_invalid_wheel_filename(tmp_path, filename):
+    whl = write_wheel(tmp_path / filename, {'demo.py': ''})
+    assert ('error', 'wheel-filename-invalid') in codes(C.check_artifacts([whl])[0])
+
+
+def test_wheel_files_and_tags(tmp_path):
+    path = tmp_path / 'demo-0.1.0-py3-none-any.whl'
+    whl = write_wheel(path, {'demo.py': '', 'demo-0.1.0.dist-info/WHEEL': 'Tag: cp39-none-any\n'})
+    assert ('warning','wheel-tag-mismatch') in codes(C.check_artifacts([whl])[0])
+    whl = write_wheel(path, {'demo.py': '', 'demo-0.1.0.dist-info/WHEEL': 'Wheel-Version: 1.0\n'})
+    assert ('warning','wheel-no-tag') in codes(C.check_artifacts([whl])[0])
+    with zipfile.ZipFile(path, 'w') as z:
+        z.writestr('demo-0.1.0.dist-info/RECORD', '')
+    found = codes(C.check_artifacts([str(path)])[0])
+    assert ('error','wheel-file-missing') in found and ('error','metadata-missing') in found
+    assert ('error','metadata-no-name') not in found
+    whl = write_wheel(tmp_path / 'demo-0.1.0-py3.py2-none-any.whl', {'demo.py': '', 'demo-0.1.0.dist-info/WHEEL': 'Tag: py3-none-any\nTag: py2-none-any\n'})
+    assert ('warning','wheel-tag-mismatch') not in codes(C.check_artifacts([whl])[0])
+
+
+def test_record_hardening(tmp_path):
+    path = tmp_path / 'demo-0.1.0-py3-none-any.whl'
+    di = 'demo-0.1.0.dist-info'
+    rec = ('demo.py,nope,negative\ndemo.py,md5=bad,1\n../bad,sha256=,0\n%s/RECORD,sha256=abc,10\n' % di).encode()
+    whl = write_wheel(path, {'demo.py': 'a', '../bad': 'x'}, record_text_override=rec)
+    with zipfile.ZipFile(path, 'a') as z:
+        z.writestr('demo.py', 'a')
+    found = codes(C.check_artifacts([whl])[0])
+    for code in ['wheel-duplicate-entry', 'record-duplicate-row', 'record-hash-malformed', 'wheel-unsafe-path']:
+        assert ('error',code) in found
+    assert ('warning','record-hash-weak') in found and ('warning','record-self-hash') in found
+    assert ('error','record-hash-mismatch') in found
+    whl = write_wheel(path, {'demo.py':'a'}, record_text_override=b'demo.py,unknown=x,-1\n')
+    found = codes(C.check_artifacts([whl])[0])
+    assert ('error','record-size-malformed') in found and ('error','record-hash-malformed') in found
+
+
+def test_pairing_and_toplevel(tmp_path):
+    whl = write_wheel(tmp_path / 'demo-1.0-py3-none-any.whl', {'demo.py': ''}, version='1.0')
+    old = write_sdist(tmp_path / 'demo-2.0.tar.gz', 'demo-2.0', {'PKG-INFO':pkg_info_text(version='2.0'), 'missing.py':'', 'setup.py':''})
+    match = write_sdist(tmp_path / 'demo-1.0.0.tar.gz', 'demo-1.0.0', {'PKG-INFO':pkg_info_text(version='1.0.0'), 'demo.py':'', 'setup.py':'', 'demo/__pycache__/a.pyc':'', 'demo.egg-info/a.py':''})
+    rep = C.check_artifacts([whl, old, match])[0]
+    assert not {f.code for f in rep.findings} & {'sdist-file-missing-in-wheel','wheel-sdist-version-mismatch'}
+    assert ('warning','wheel-sdist-version-mismatch') in codes(C.check_artifacts([whl,old])[0])
+    other = write_sdist(tmp_path / 'other-1.0.tar.gz', 'other-1.0', {'PKG-INFO':pkg_info_text('other','1.0'), 'missing.py':''})
+    assert ('info','wheel-sdist-unpaired') in codes(C.check_artifacts([whl,other])[0])
+
+@pytest.mark.parametrize('suffix,mode', [('.tar','w'),('.tar.bz2','w:bz2'),('.tar.xz','w:xz')])
+def test_sdist_formats_and_unsafe(tmp_path,suffix,mode):
+    path = tmp_path / ('demo-0.1.0'+suffix)
+    with tarfile.open(path,mode) as tf:
+        for name,data in [('demo-0.1.0/PKG-INFO',pkg_info_text()), ('../bad.py',b'')]:
+            item=tarfile.TarInfo(name); item.size=len(data); tf.addfile(item,io.BytesIO(data))
+    assert C.parse_sdist_filename(str(path)) == ('demo','0.1.0')
+    assert ('error','sdist-unsafe-path') in codes(C.check_artifacts([str(path)])[0])
+
+
+def test_pkg_info_exact_and_preferred(tmp_path):
+    path=write_sdist(tmp_path/'demo-0.1.0.tar.gz','demo-0.1.0',{'fooPKG-INFO':pkg_info_text(), 'PKG-INFO':pkg_info_text(), 'demo.py':''})
+    assert C.read_sdist(path).pkg_info['Name'] == ['demo']
+    path=write_sdist(tmp_path/'demo-0.1.0.tar.gz','demo-0.1.0',{'fooPKG-INFO':pkg_info_text(), 'demo.py':''})
+    assert ('error','sdist-no-pkg-info') in codes(C.check_artifacts([path])[0])
+
+@pytest.mark.parametrize('config,expected', [
+    ('[project]\nname="demo"\n[tool.setuptools]\npackages=[\n "demo.sub",\n]\npy-modules=["solo"]\n', ('demo',['demo','solo'])),
+    ('[other]\nname="wrong"\n[tool.flit.module]\nname="flitmod"\n', (None,['flitmod'])),
+    ('[tool.poetry]\nname="demo"\n[[tool.poetry.packages]]\ninclude="demo.sub"\n', ('demo',['demo'])),
+    ('[tool.hatch.build.targets.wheel]\npackages=["src/demo"]\n', (None,['demo'])),
+    ('[tool.setuptools.packages.find]\npackages=["wrong"]\n', (None,None)),
+])
+def test_project_toml_sections(tmp_path,config,expected):
+    (tmp_path/'pyproject.toml').write_text(config)
+    assert C.expected_packages_from_project(str(tmp_path)) == expected
+
+
+def test_project_cfg_and_discovery(tmp_path):
+    (tmp_path/'setup.cfg').write_text('[metadata]\nname = demo\n[options]\npackages =\n    demo.sub\n    other\npy_modules = solo, extra\n')
+    assert C.expected_packages_from_project(str(tmp_path)) == ('demo',['demo','extra','other','solo'])
+    (tmp_path/'setup.cfg').write_text('[options]\npackages = find:\n')
+    for directory in ['src/ns','rootpkg','src/tests','src/.hidden']:
+        (tmp_path/directory).mkdir(parents=True)
+        (tmp_path/directory/'module.py').write_text('')
+    (tmp_path/'rootpkg/__init__.py').write_text('')
+    assert C.expected_packages_from_project(str(tmp_path))[1] == ['ns']
+
+
+def test_cli_json_directory_and_missing(tmp_path,capsys):
+    import json
+    directory=tmp_path/'dist'; directory.mkdir()
+    assert cli_main(['check',str(directory),'--report','json','--quiet']) == 1
+    assert json.loads(capsys.readouterr().out)[0]['findings'][0]['code'] == 'no-artifacts'
+    write_wheel(directory/'demo-0.1.0-py3-none-any.whl',{'demo.py':''})
+    assert cli_main(['check',str(directory),'--report','json']) == 0
+    assert len(json.loads(capsys.readouterr().out)) == 1
+    assert cli_main(['check',str(tmp_path/'missing.whl'),'--quiet']) == 1
+
+
+def test_smoke_modules_truncated_and_cleanup(tmp_path,monkeypatch):
+    whl=write_wheel(tmp_path/'demo-0.1.0-py3-none-any.whl', {'ns/sub.py':'', '_native.cpython-312.so':'', **{'m%d.py'%i:'' for i in range(26)}})
+    wheel=C.read_wheel(whl)
+    assert 'ns' in C._top_level_modules(wheel) and '_native' in C._top_level_modules(wheel)
+    temp=tmp_path/'smoke'; temp.mkdir()
+    monkeypatch.setattr(C.tempfile,'mkdtemp',lambda **kw: str(temp))
+    calls=[]
+    def run(args, **kw):
+        calls.append(kw)
+        raise C.subprocess.TimeoutExpired(args, kw['timeout'])
+    monkeypatch.setattr(C.subprocess,'run',run)
+    rep=C.ArtifactReport(whl,'wheel'); C.smoke_test_wheel(wheel,rep,timeout=1)
+    assert ('info','smoke-truncated') in codes(rep)
+    assert calls[0]['cwd'] == str(temp) and calls[0]['timeout'] <= 1
+    assert not temp.exists()
