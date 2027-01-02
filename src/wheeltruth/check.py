@@ -484,6 +484,7 @@ def check_typing(wheel, rep):
             missing = sorted(
                 s for s in entry["extensions"]
                 if s not in entry["py"] and s not in entry["pyi"]
+                and f"{s}/__init__" not in entry["pyi"]
             )
             for stem in missing:
                 rep.add(

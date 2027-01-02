@@ -275,6 +275,24 @@ def test_compiled_extension_without_source_or_stub_warns(tmp_path):
     assert missing[0].severity == "warning"
 
 
+@pytest.mark.parametrize("stub_path, should_warn", [
+    ("demo/native.pyi", False),
+    ("demo/native/__init__.pyi", False),
+    ("demo/native/child.pyi", True),
+    ("demo/native_other/__init__.pyi", True),
+])
+def test_compiled_extension_package_stub_coverage(tmp_path, stub_path, should_warn):
+    whl = write_wheel(tmp_path / "demo-0.1.0-py3-none-any.whl", {
+        "demo/__init__.py": b"",
+        "demo/py.typed": b"",
+        "demo/native.cpython-312-x86_64-linux-gnu.so": b"binary",
+        stub_path: b"x: int\n",
+    })
+    (rep,) = C.check_artifacts([whl])
+    missing = [f.detail for f in rep.findings if f.code == "typing-stub-missing"]
+    assert missing == (["demo/native"] if should_warn else [])
+
+
 def test_stub_orphan_is_info_only(tmp_path):
     whl = write_wheel(tmp_path / "demo-0.1.0-py3-none-any.whl", {
         "demo/__init__.py": b"",
